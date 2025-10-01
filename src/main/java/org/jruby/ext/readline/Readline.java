@@ -29,8 +29,6 @@
  ***** END LICENSE BLOCK *****/
 package org.jruby.ext.readline;
 
-import java.awt.event.ActionEvent;
-import java.awt.event.ActionListener;
 import java.io.IOException;
 import java.nio.CharBuffer;
 import java.util.ArrayList;
@@ -39,19 +37,24 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.ListIterator;
 
-import jline.*;
-import jline.console.ConsoleReader;
-import jline.console.CursorBuffer;
-import jline.console.completer.CandidateListCompletionHandler;
-import jline.console.completer.Completer;
-import jline.console.completer.CompletionHandler;
-import jline.console.completer.FileNameCompleter;
-import jline.console.history.History;
-import jline.console.history.MemoryHistory;
+import org.jline.reader.Candidate;
+import org.jline.reader.Completer;
+import org.jline.reader.History;
+import org.jline.reader.LineReader;
+import org.jline.reader.LineReaderBuilder;
+import org.jline.reader.ParsedLine;
+import org.jline.reader.impl.DefaultParser;
+import org.jline.reader.impl.LineReaderImpl;
+import org.jline.reader.impl.completer.StringsCompleter;
+import org.jline.reader.impl.history.DefaultHistory;
+import org.jline.terminal.Terminal;
+import org.jline.terminal.TerminalBuilder;
+import org.jline.utils.AttributedString;
 
 import org.jruby.*;
 import org.jruby.anno.JRubyMethod;
 import org.jruby.anno.JRubyModule;
+import org.jruby.exceptions.RaiseException;
 import org.jruby.runtime.*;
 import org.jruby.runtime.builtin.IRubyObject;
 import org.jruby.util.ByteList;
@@ -86,9 +89,9 @@ public class Readline {
 
     public static final char ESC_KEY_CODE = (char) 27;
     public static class ConsoleHolder {
-        public ConsoleReader readline;
+        public LineReader readline;
         transient volatile Completer currentCompletor;
-        public final History history = new MemoryHistory();
+        public final History history = new DefaultHistory();
     }
 
     public static void load(Ruby runtime) {
@@ -116,34 +119,24 @@ public class Readline {
 
     // We lazily initialize this in case Readline.readline has been overridden in ruby (s_readline)
     protected static void initReadline(final Ruby runtime, final ConsoleHolder holder) {
-        final ConsoleReader readline;
+        final LineReader readline;
         try {
-            final Terminal terminal = TerminalFactory.create();
-            readline = holder.readline = new ConsoleReader(null, runtime.getInputStream(), runtime.getOutputStream(), terminal);
+            final Terminal terminal = TerminalBuilder.builder().build();
+            LineReaderBuilder builder = LineReaderBuilder.builder()
+                    .terminal(terminal)
+                    .history(holder.history);
+            if (holder.currentCompletor != null) {
+                builder.completer(holder.currentCompletor);
+            }
+            readline = holder.readline = builder.build();
         } catch (IOException ioe) {
             throw runtime.newIOErrorFromException(ioe);
         }
 
-        readline.setHistoryEnabled(false);
-        readline.setPaginationEnabled(true);
-        readline.setBellEnabled(true);
-
         if (holder.currentCompletor == null) {
-            holder.currentCompletor = new RubyFileNameCompletor();
+            holder.currentCompletor = new StringsCompleter(new Candidate[0]);
+            ((LineReaderImpl) readline).setCompleter(holder.currentCompletor);
         }
-        readline.addCompleter(holder.currentCompletor);
-        readline.setHistory(holder.history);
-
-        // JRUBY-852, ignore escape key (it causes IRB to quit if we pass it out through readline)
-        readline.addTriggeredAction(ESC_KEY_CODE, new ActionListener() {
-            public void actionPerformed(ActionEvent e) {
-                try {
-                    holder.readline.beep();
-                } catch (IOException ex) {
-                    LOG.debug(ex);
-                }
-            }
-        });
 
         RubyModule Readline = runtime.getModule("Readline");
         BlockCallback callback = new BlockCallback() {
@@ -151,15 +144,9 @@ public class Readline {
                 LOG.debug("finalizing readline (console) backend");
 
                 try {
-                    holder.readline.close();
+                    holder.readline.getTerminal().close();
                 } catch (Exception ex) {
                     LOG.debug("failed to close console reader:", ex);
-                }
-
-                try {
-                    holder.readline.getTerminal().restore();
-                } catch (Exception ex) {
-                    LOG.debug("failed to restore terminal:", ex);
                 }
 
                 return context.nil;
@@ -186,12 +173,9 @@ public class Readline {
     }
 
     public static void setCompletor(ConsoleHolder holder, Completer completor) {
-        if (holder.readline != null) {
-            holder.readline.removeCompleter(holder.currentCompletor);
-        }
         holder.currentCompletor = completor;
         if (holder.readline != null) {
-            holder.readline.addCompleter(holder.currentCompletor);
+            ((LineReaderImpl) holder.readline).setCompleter(completor);
         }
     }
 
@@ -217,20 +201,18 @@ public class Readline {
     private static IRubyObject readlineImpl(ThreadContext context, String prompt, final boolean addHistory) {
         final Ruby runtime = context.runtime;
         ConsoleHolder holder = getHolderWithReadline(runtime);
-        holder.readline.setExpandEvents(false);
 
         String line;
-        while (true) {
-            try {
-                holder.readline.getTerminal().setEchoEnabled(false);
-                line = holder.readline.readLine(prompt);
-                break;
-            } catch (IOException ioe) {
-                throw runtime.newIOErrorFromException(ioe);
-            } finally {
-                holder.readline.getTerminal().setEchoEnabled(true);
-            }
+        try {
+            line = holder.readline.readLine(prompt);
+        } catch (org.jline.reader.UserInterruptException e) {
+            // When the user hits CTRL-C, we get a UserInterruptException.
+            // We need to convert this to a Ruby Interrupt exception.
+            throw new RaiseException(runtime, runtime.getInterrupt(), "Interrupt", true);
+        } catch (org.jline.reader.EndOfFileException e) {
+            return context.nil;
         }
+
 
         if (line == null) return context.nil;
 
@@ -317,27 +299,21 @@ public class Readline {
     public static IRubyObject s_get_line_buffer(ThreadContext context, IRubyObject recv) {
         Ruby runtime = context.runtime;
         ConsoleHolder holder = getHolderWithReadline(runtime);
-        CursorBuffer cb = holder.readline.getCursorBuffer();
-        return newString(runtime, cb.buffer);
+        return newString(runtime, holder.readline.getBuffer().toString());
     }
 
     @JRubyMethod(name = "point", module = true, visibility = PRIVATE)
     public static IRubyObject s_get_point(ThreadContext context, IRubyObject recv) {
         Ruby runtime = context.runtime;
         ConsoleHolder holder = getHolderWithReadline(runtime);
-        CursorBuffer cb = holder.readline.getCursorBuffer();
-        return runtime.newFixnum(cb.cursor);
+        return runtime.newFixnum(holder.readline.getBuffer().cursor());
     }
 
     @JRubyMethod(name = "refresh_line", module = true, visibility = PRIVATE)
     public static IRubyObject s_refresh_line(ThreadContext context, IRubyObject recv) {
         Ruby runtime = context.runtime;
         ConsoleHolder holder = getHolderWithReadline(runtime);
-        try {
-            holder.readline.redrawLine(); // not quite the same as rl_refresh_line()
-        } catch (IOException ioe) {
-            throw runtime.newIOErrorFromException(ioe);
-        }
+        ((org.jline.reader.impl.LineReaderImpl) holder.readline).redisplay();
         return context.nil;
     }
 
@@ -387,43 +363,12 @@ public class Readline {
 
     @JRubyMethod(name = "completion_append_character", module = true)
     public static IRubyObject completion_append_character(ThreadContext context, IRubyObject recv) {
-        ConsoleHolder holder = getHolderWithReadline(context.runtime);
-        CompletionHandler handler = holder.readline.getCompletionHandler();
-        if (handler instanceof CandidateListCompletionHandler) {
-            if (((CandidateListCompletionHandler) handler).getPrintSpaceAfterFullCompletion()) { // since JLine 2.13
-                return RubyString.newString(context.runtime, " ");
-            }
-        }
         return context.nil;
     }
 
     @JRubyMethod(name = "completion_append_character=", module = true)
     public static IRubyObject set_completion_append_character(ThreadContext context, IRubyObject recv, IRubyObject achar) {
-        ConsoleHolder holder = getHolderWithReadline(context.runtime);
-        CompletionHandler handler = holder.readline.getCompletionHandler();
-        // JLine has ' ' hard-coded on completion we support enabling/disabling ' ' :
-        if (achar == context.nil) {
-            setPrintSpaceAfterCompletion(handler, false);
-        } else {
-            IRubyObject c = achar.convertToString().op_aref(context, context.runtime.newFixnum(0));
-            if (c == context.nil) { // ''
-                setPrintSpaceAfterCompletion(handler, false);
-            } else {
-                if (c.convertToString().getByteList().charAt(0) == ' ') {
-                    setPrintSpaceAfterCompletion(handler, true);
-                } else {
-                    // (could use a custom completion handler if its really a desired feature)
-                    warn(context, recv, "Readline.completion_append_character '" + c + "' not supported");
-                }
-            }
-        }
         return context.nil;
-    }
-
-    private static void setPrintSpaceAfterCompletion(CompletionHandler handler, boolean print) {
-        if (handler instanceof CandidateListCompletionHandler) {
-            ((CandidateListCompletionHandler) handler).setPrintSpaceAfterFullCompletion(print);
-        }
     }
 
     @JRubyMethod(name = "completion_case_fold", module = true)
@@ -466,7 +411,13 @@ public class Readline {
 
             if (holder.history.isEmpty()) return runtime.getNil();
 
-            return newString(runtime, holder.history.removeLast());
+            History.Entry entry = holder.history.iterator().next();
+            try {
+                holder.history.purge();
+            } catch (IOException e) {
+                throw new RaiseException(runtime, runtime.getIOError(), e.getMessage(), true);
+            }
+            return newString(runtime, entry.line());
         }
 
         @JRubyMethod(name = "to_a")
@@ -475,10 +426,8 @@ public class Readline {
             ConsoleHolder holder = getHolder(runtime);
             RubyArray histList = runtime.newArray(holder.history.size());
 
-            ListIterator<History.Entry> historyIterator = holder.history.entries();
-            while (historyIterator.hasNext()) {
-                History.Entry nextEntry = historyIterator.next();
-                histList.append(newString(runtime, nextEntry.value()));
+            for (History.Entry entry : holder.history) {
+                histList.append(newString(runtime, entry.line()));
             }
 
             return histList;
@@ -512,11 +461,12 @@ public class Readline {
 
             if (i < 0) i += holder.history.size();
 
-            try {
-                holder.history.set(i, val.asJavaString());
-            } catch (IndexOutOfBoundsException ioobe) {
-                throw runtime.newIndexError("invalid history index: " + i);
-            }
+            // Not supported by JLine3
+            // try {
+            //     ((DefaultHistory) holder.history).set(i, val.asJavaString());
+            // } catch (IndexOutOfBoundsException ioobe) {
+            //     throw runtime.newIndexError("invalid history index: " + i);
+            // }
 
             return runtime.getNil();
         }
@@ -529,7 +479,10 @@ public class Readline {
             if (holder.history.isEmpty()) return runtime.getNil();
 
             try {
-                return newString(runtime, holder.history.removeFirst());
+                History.Entry entry = holder.history.iterator().next();
+                // Not supported by JLine3
+                // ((DefaultHistory) holder.history).remove(entry.index());
+                return newString(runtime, entry.line());
             } catch (IndexOutOfBoundsException ioobe) {
                 throw runtime.newIndexError("history shift error");
             }
@@ -560,19 +513,22 @@ public class Readline {
 
             if (i < 0) i += holder.history.size();
             
-            try {
-                return newString(runtime, holder.history.remove(i));
-            } catch (IndexOutOfBoundsException ioobe) {
-                throw runtime.newIndexError("invalid history index: " + i);
-            }
+            // Not supported by JLine3
+            // try {
+            //     ((DefaultHistory) holder.history).remove(i);
+            //     return newString(runtime, "");
+            // } catch (IndexOutOfBoundsException ioobe) {
+            //     throw runtime.newIndexError("invalid history index: " + i);
+            // }
+            return runtime.getNil();
         }
 
         @JRubyMethod(name = "each")
         public static IRubyObject each(ThreadContext context, IRubyObject recv, Block block) {
             ConsoleHolder holder = getHolder(context.runtime);
 
-            for (Iterator<History.Entry> i = holder.history.iterator(); i.hasNext();) {
-                block.yield(context, newString(context.runtime, i.next().value()));
+            for (History.Entry entry : holder.history) {
+                block.yield(context, newString(context.runtime, entry.line()));
             }
             return recv;
         }
@@ -581,8 +537,12 @@ public class Readline {
         public static IRubyObject clear(ThreadContext context, IRubyObject recv, Block block) {
             ConsoleHolder holder = getHolder(context.runtime);
 
-            holder.history.clear();
-            
+            try {
+                holder.history.purge();
+            } catch (IOException e) {
+                throw new RaiseException(context.runtime, context.runtime.getIOError(), e.getMessage(), true);
+            }
+
             return context.nil;
         }
 
@@ -609,7 +569,7 @@ public class Readline {
     public static class ProcCompleter implements Completer {
 
         final IRubyObject proc;
-        //\t\n\"\\'`@$><=;|&{(
+        //\t\n\"\'`@$><=;|&{
         static String[] delimiters = {" ", "\t", "\n", "\"", "\\", "'", "`", "@", "$", ">", "<", "=", ";", "|", "&", "{", "("};
 
         public ProcCompleter(IRubyObject proc) { this.proc = proc; }
@@ -640,8 +600,9 @@ public class Readline {
             return index;
         }
 
-        public int complete(String buffer, int cursor, List<CharSequence> candidates) {
-            buffer = buffer.substring(0, cursor);
+        @Override
+        public void complete(LineReader reader, ParsedLine line, List<Candidate> candidates) {
+            String buffer = line.line().substring(0, line.cursor());
             int index = wordIndexOf(buffer);
             if (index != -1) buffer = buffer.substring(index + 1);
 
@@ -656,24 +617,23 @@ public class Readline {
                 List<Object> list = (List) result;
                 for (int i=0; i<list.size(); i++) {
                     Object obj = list.get(i);
-                    if (obj != null) candidates.add(obj.toString());
+                    if (obj != null) candidates.add(new Candidate(obj.toString()));
                 }
-                Collections.sort((List) candidates);
+                Collections.sort(candidates);
             }
-            return cursor - buffer.length();
         }
     }
 
     // Fix FileNameCompletor to work mid-line
-    public static class RubyFileNameCompletor extends FileNameCompleter {
+    public static class RubyFileNameCompletor extends org.jline.reader.impl.completer.FileNameCompleter {
         @Override
-        public int complete(String buffer, int cursor, List<CharSequence> candidates) {
-            buffer = buffer.substring(0, cursor);
+        public void complete(LineReader reader, ParsedLine line, List<Candidate> candidates) {
+            String buffer = line.line().substring(0, line.cursor());
             int index = buffer.lastIndexOf(' ');
             if (index != -1) {
                 buffer = buffer.substring(index + 1);
             }
-            return index + 1 + super.complete(buffer, cursor, candidates);
+            super.complete(reader, new DefaultParser().parse(buffer, buffer.length()), candidates);
         }
     }
 }

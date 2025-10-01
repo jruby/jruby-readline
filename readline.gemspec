@@ -14,7 +14,7 @@ Gem::Specification.new do |s|
   s.files = Dir['[A-Z]*'] + Dir['lib/**/*']
   s.platform = 'java'
   s.required_ruby_version = '>= 2.3'
-  s.requirements << "jar jline:jline, #{Readline::Version::JLINE_VERSION}"
+  s.requirements << "jar org.jline:jline, #{Readline::Version::JLINE_VERSION}"
 end
 
 # vim: syntax=Ruby
