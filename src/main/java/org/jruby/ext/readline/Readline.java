@@ -33,10 +33,9 @@ import java.io.IOException;
 import java.nio.CharBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Iterator;
 import java.util.List;
-import java.util.ListIterator;
 
+import org.jline.reader.Binding;
 import org.jline.reader.Candidate;
 import org.jline.reader.Completer;
 import org.jline.reader.History;
@@ -49,7 +48,6 @@ import org.jline.reader.impl.completer.StringsCompleter;
 import org.jline.reader.impl.history.DefaultHistory;
 import org.jline.terminal.Terminal;
 import org.jline.terminal.TerminalBuilder;
-import org.jline.utils.AttributedString;
 
 import org.jruby.*;
 import org.jruby.anno.JRubyMethod;
@@ -91,7 +89,7 @@ public class Readline {
     public static class ConsoleHolder {
         public LineReader readline;
         transient volatile Completer currentCompletor;
-        public final History history = new DefaultHistory();
+        public final DefaultHistory history = new DefaultHistory();
     }
 
     public static void load(Ruby runtime) {
@@ -124,7 +122,8 @@ public class Readline {
             final Terminal terminal = TerminalBuilder.builder().build();
             LineReaderBuilder builder = LineReaderBuilder.builder()
                     .terminal(terminal)
-                    .history(holder.history);
+                    .history(holder.history)
+                    .variable(LineReader.HISTORY_FILE, null); // keep history in-memory only, matching JLine 2 MemoryHistory behavior
             if (holder.currentCompletor != null) {
                 builder.completer(holder.currentCompletor);
             }
@@ -137,6 +136,10 @@ public class Readline {
             holder.currentCompletor = new StringsCompleter(new Candidate[0]);
             ((LineReaderImpl) readline).setCompleter(holder.currentCompletor);
         }
+
+        // JRUBY-852: ignore ESC key so it doesn't cause IRB to quit
+        readline.getKeyMaps().get(LineReader.MAIN).bind(
+                (Binding) () -> readline.callWidget(LineReader.BEEP), "");
 
         RubyModule Readline = runtime.getModule("Readline");
         BlockCallback callback = new BlockCallback() {
@@ -212,7 +215,6 @@ public class Readline {
         } catch (org.jline.reader.EndOfFileException e) {
             return context.nil;
         }
-
 
         if (line == null) return context.nil;
 
@@ -368,6 +370,7 @@ public class Readline {
 
     @JRubyMethod(name = "completion_append_character=", module = true)
     public static IRubyObject set_completion_append_character(ThreadContext context, IRubyObject recv, IRubyObject achar) {
+        warn(context, recv, "Readline.completion_append_character= not supported by JLine 3");
         return context.nil;
     }
 
@@ -411,13 +414,10 @@ public class Readline {
 
             if (holder.history.isEmpty()) return runtime.getNil();
 
-            History.Entry entry = holder.history.iterator().next();
-            try {
-                holder.history.purge();
-            } catch (IOException e) {
-                throw new RaiseException(runtime, runtime.getIOError(), e.getMessage(), true);
-            }
-            return newString(runtime, entry.line());
+            int last = holder.history.last();
+            String line = holder.history.get(last);
+            holder.history.remove(last);
+            return newString(runtime, line);
         }
 
         @JRubyMethod(name = "to_a")
@@ -461,12 +461,11 @@ public class Readline {
 
             if (i < 0) i += holder.history.size();
 
-            // Not supported by JLine3
-            // try {
-            //     ((DefaultHistory) holder.history).set(i, val.asJavaString());
-            // } catch (IndexOutOfBoundsException ioobe) {
-            //     throw runtime.newIndexError("invalid history index: " + i);
-            // }
+            try {
+                holder.history.set(i, val.asJavaString());
+            } catch (IndexOutOfBoundsException ioobe) {
+                throw runtime.newIndexError("invalid history index: " + i);
+            }
 
             return runtime.getNil();
         }
@@ -479,10 +478,10 @@ public class Readline {
             if (holder.history.isEmpty()) return runtime.getNil();
 
             try {
-                History.Entry entry = holder.history.iterator().next();
-                // Not supported by JLine3
-                // ((DefaultHistory) holder.history).remove(entry.index());
-                return newString(runtime, entry.line());
+                int first = holder.history.first();
+                String line = holder.history.get(first);
+                holder.history.remove(first);
+                return newString(runtime, line);
             } catch (IndexOutOfBoundsException ioobe) {
                 throw runtime.newIndexError("history shift error");
             }
@@ -512,15 +511,14 @@ public class Readline {
             int i = RubyNumeric.num2int(index);
 
             if (i < 0) i += holder.history.size();
-            
-            // Not supported by JLine3
-            // try {
-            //     ((DefaultHistory) holder.history).remove(i);
-            //     return newString(runtime, "");
-            // } catch (IndexOutOfBoundsException ioobe) {
-            //     throw runtime.newIndexError("invalid history index: " + i);
-            // }
-            return runtime.getNil();
+
+            try {
+                String line = holder.history.get(i);
+                holder.history.remove(i);
+                return newString(runtime, line);
+            } catch (IndexOutOfBoundsException ioobe) {
+                throw runtime.newIndexError("invalid history index: " + i);
+            }
         }
 
         @JRubyMethod(name = "each")

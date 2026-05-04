@@ -1,6 +1,6 @@
 require 'readline/version'
 
-load "jline/jline/#{Readline::Version::JLINE_VERSION}/jline-#{Readline::Version::JLINE_VERSION}.jar"
+load "org/jline/jline/#{Readline::Version::JLINE_VERSION}/jline-#{Readline::Version::JLINE_VERSION}.jar"
 
 require 'readline.jar'
 
