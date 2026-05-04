@@ -35,13 +35,13 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
-import org.jline.reader.Binding;
 import org.jline.reader.Candidate;
 import org.jline.reader.Completer;
 import org.jline.reader.History;
 import org.jline.reader.LineReader;
 import org.jline.reader.LineReaderBuilder;
 import org.jline.reader.ParsedLine;
+import org.jline.reader.Widget;
 import org.jline.reader.impl.DefaultParser;
 import org.jline.reader.impl.LineReaderImpl;
 import org.jline.reader.impl.completer.StringsCompleter;
@@ -139,7 +139,7 @@ public class Readline {
 
         // JRUBY-852: ignore ESC key so it doesn't cause IRB to quit
         readline.getKeyMaps().get(LineReader.MAIN).bind(
-                (Binding) () -> readline.callWidget(LineReader.BEEP), "");
+                (Widget) () -> { readline.callWidget(LineReader.BEEP); return true; }, "");
 
         RubyModule Readline = runtime.getModule("Readline");
         BlockCallback callback = new BlockCallback() {
@@ -396,6 +396,24 @@ public class Readline {
         return context.nil; // NOT IMPLEMENTED
     }
 
+    // JLine 3's DefaultHistory has no remove(int) or set(int, String).
+    // We implement them by rebuilding the history list via purge() + re-add.
+    private static void removeAt(Ruby runtime, ConsoleHolder holder, int index) {
+        List<String> entries = new ArrayList<String>();
+        for (History.Entry e : holder.history) entries.add(e.line());
+        entries.remove(index);
+        try { holder.history.purge(); } catch (IOException e) { throw runtime.newIOErrorFromException(e); }
+        for (String line : entries) holder.history.add(line);
+    }
+
+    private static void setAt(Ruby runtime, ConsoleHolder holder, int index, String value) {
+        List<String> entries = new ArrayList<String>();
+        for (History.Entry e : holder.history) entries.add(e.line());
+        entries.set(index, value);
+        try { holder.history.purge(); } catch (IOException e) { throw runtime.newIOErrorFromException(e); }
+        for (String line : entries) holder.history.add(line);
+    }
+
     public static class HistoryMethods {
         @JRubyMethod(name = {"push", "<<"}, rest = true)
         public static IRubyObject s_push(IRubyObject recv, IRubyObject[] lines) {
@@ -416,7 +434,7 @@ public class Readline {
 
             int last = holder.history.last();
             String line = holder.history.get(last);
-            holder.history.remove(last);
+            removeAt(runtime, holder, last);
             return newString(runtime, line);
         }
 
@@ -461,12 +479,10 @@ public class Readline {
 
             if (i < 0) i += holder.history.size();
 
-            try {
-                holder.history.set(i, val.asJavaString());
-            } catch (IndexOutOfBoundsException ioobe) {
+            if (i < 0 || i >= holder.history.size()) {
                 throw runtime.newIndexError("invalid history index: " + i);
             }
-
+            setAt(runtime, holder, i, val.asJavaString());
             return runtime.getNil();
         }
 
@@ -480,7 +496,7 @@ public class Readline {
             try {
                 int first = holder.history.first();
                 String line = holder.history.get(first);
-                holder.history.remove(first);
+                removeAt(runtime, holder, first);
                 return newString(runtime, line);
             } catch (IndexOutOfBoundsException ioobe) {
                 throw runtime.newIndexError("history shift error");
@@ -514,7 +530,7 @@ public class Readline {
 
             try {
                 String line = holder.history.get(i);
-                holder.history.remove(i);
+                removeAt(runtime, holder, i);
                 return newString(runtime, line);
             } catch (IndexOutOfBoundsException ioobe) {
                 throw runtime.newIndexError("invalid history index: " + i);
